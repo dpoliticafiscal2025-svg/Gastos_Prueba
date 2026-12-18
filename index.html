@@ -11,7 +11,8 @@
 <script>
   const CONFIG = {
     SHEET_ID: '1neI59ibTy5Azr5XGLASF0JenCAKvL4wKPuIwBG3-7gg',
-    SHEET_NAME: '01_BASE_GASTOS'
+    SHEET_NAME: '01_BASE_GASTOS',
+    CATALOG_SHEET_NAME: '02_CATALOGOS'
   };
 </script>
 <style>
@@ -123,6 +124,7 @@
   .kpi,.card{border-radius:12px;}
   .table-scroll{overflow-x:auto;}
   .table-scroll table{min-width:690px;}
+  .detail-table{min-width:1120px;}
   .pagination{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:16px;font-size:.8rem;}
   .pagination .controls{display:flex;gap:8px;align-items:center;}
   .pagination button{background:#fff;border:1px solid var(--border);border-radius:7px;padding:7px 11px;color:var(--guinda);font-family:var(--font);cursor:pointer;}
@@ -209,6 +211,8 @@
   th:last-child{border-radius:0 8px 8px 0;}
   td{padding:11px 9px;border-bottom:1px solid #F1EDE8;}
   tr:hover td{background:#F9F5F1;}
+  .total-row th,.total-row td{background:#F8F1E7;color:var(--guinda-dark);font-weight:700;border-top:1px solid #E5D5BD;border-bottom:1px solid #E5D5BD;}
+  .total-row:hover th,.total-row:hover td{background:#F8F1E7;}
   .barcell{background:#F0EAE3;border-radius:5px;}
   .barcell .fill{background:var(--dorado);}
   .footnote,.note{color:var(--soft);line-height:1.5;}
@@ -244,6 +248,14 @@
 <script>
 const COL = {ID:0, EJERCICIO:1, MES_NUM:2, MES:3, TIPO:4, CONCEPTO:5, ARTICULO:6, RANGO:7, AMBITO:8, BENEF:9, MONTO:10, CONTRIB:11};
 const MIN_COLUMNS = 12;
+const DETAIL_CATALOG_RANGE = 'B31:B45';
+// El orden corresponde, posición por posición, al rango 02_CATALOGOS!B31:B45.
+const DETAIL_ARTICLE_CODES = ['131','273','274','275 BIS','275 TER','276','277','278','279','281 y 282','283','284','286','287','296 BIS'];
+let DETAIL_BY_ARTICLE = new Map();
+
+function normalizeArticle(value){
+  return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toUpperCase().replace(/\s+/g,' ');
+}
 
 function finiteNumber(value){
   if(value === null || value === undefined || value === '') return null;
@@ -266,7 +278,7 @@ async function fetchSheetRows(sheetId, sheetName){
   if(json.status !== 'ok' || !json.table || !Array.isArray(json.table.rows))
     throw new Error('Google Sheets no devolvió una tabla válida. Revisa el acceso y el nombre de la pestaña.');
   if((json.table.cols || []).length < MIN_COLUMNS)
-    throw new Error('La hoja necesita las once columnas originales y la columna final de contribuyentes.');
+    throw new Error('La hoja debe incluir las doce columnas de la base, incluida la columna de contribuyentes.');
   if([COL.EJERCICIO,COL.MES_NUM,COL.BENEF,COL.MONTO,COL.CONTRIB].some(i=>json.table.cols[i].type!=='number'))
     throw new Error('Las columnas de ejercicio, mes, beneficiarios, monto y contribuyentes deben ser numéricas.');
   const rawRows = json.table.rows;
@@ -290,6 +302,7 @@ async function fetchSheetRows(sheetId, sheetName){
       rejected++;
       return;
     }
+    const articulo = String(get(COL.ARTICULO) ?? '').trim();
     data.push({
       id: get(COL.ID),
       ejercicio,
@@ -297,7 +310,7 @@ async function fetchSheetRows(sheetId, sheetName){
       mes: get(COL.MES),
       tipo: String(tipo).trim(),
       concepto: String(concepto).trim(),
-      articulo: get(COL.ARTICULO),
+      articulo,
       rango: get(COL.RANGO),
       ambito: get(COL.AMBITO),
       beneficiarios,
@@ -307,6 +320,23 @@ async function fetchSheetRows(sheetId, sheetName){
   });
   if(rejected) console.warn(`[Calidad] ${rejected} filas omitidas por datos estructurales inválidos.`);
   return data;
+}
+
+async function fetchCatalogDetails(sheetId, sheetName){
+  const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}&range=${encodeURIComponent(DETAIL_CATALOG_RANGE)}`;
+  const res = await fetch(url);
+  if(!res.ok) throw new Error('No se pudo leer el catálogo de detalles en 02_CATALOGOS.');
+  const text = await res.text();
+  const jsonStart = text.indexOf('{');
+  const jsonEnd = text.lastIndexOf('}');
+  if(jsonStart<0 || jsonEnd<=jsonStart) throw new Error('El catálogo devolvió un formato de respuesta inesperado.');
+  const json = JSON.parse(text.substring(jsonStart, jsonEnd+1));
+  if(json.status !== 'ok' || !json.table || !Array.isArray(json.table.rows))
+    throw new Error('Google Sheets no devolvió el rango B31:B45 del catálogo.');
+  const labels = json.table.rows.map(row=>String(row.c?.[0]?.v ?? '').trim());
+  if(labels.length !== DETAIL_ARTICLE_CODES.length || labels.some(label=>!label))
+    throw new Error('El catálogo 02_CATALOGOS debe conservar 15 nombres consecutivos en B31:B45.');
+  return new Map(DETAIL_ARTICLE_CODES.map((article,index)=>[normalizeArticle(article),labels[index]]));
 }
 
 const MES_NOMBRE = ['','Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
@@ -343,7 +373,7 @@ function agruparContribuciones(rows){
 }
 
 let DATA = [];
-let FILTERS = { year:null, periodo:'anual', mesIni:1, mesFin:12, tipo:'', conceptos:[] };
+let FILTERS = { year:null, periodo:'anual', mesIni:1, mesFin:12, tipo:'', articulo:'', conceptos:[], detalle:'' };
 let YEAR_CUTOFF = new Map();
 let resumenChart = null;
 let analysisCharts = {evol:null, acum:null, vs:null, tipo:null, concepto:null};
@@ -352,6 +382,8 @@ const PAGE_SIZE = 50;
 (async function init(){
   try{
     DATA = await fetchSheetRows(CONFIG.SHEET_ID, CONFIG.SHEET_NAME);
+    DETAIL_BY_ARTICLE = await fetchCatalogDetails(CONFIG.SHEET_ID, CONFIG.CATALOG_SHEET_NAME);
+    DATA.forEach(row=>{ row.detalle = row.tipo==='Reducciones' ? (DETAIL_BY_ARTICLE.get(normalizeArticle(row.articulo)) || '') : ''; });
     if(DATA.length === 0){
       showError('La hoja se leyó correctamente pero no se encontraron filas con datos.');
       return;
@@ -413,6 +445,7 @@ function buildDashboard(years){
       nav.querySelectorAll('button').forEach(x=>{ if(x!==b) x.removeAttribute('aria-current'); });
       document.getElementById(id).classList.add('active');
       document.getElementById('filterbar').style.display = 'flex';
+      setDetailFilterVisibility(id==='v-detalle');
       window.scrollTo({top:0,behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
     };
     nav.appendChild(b);
@@ -449,6 +482,7 @@ function buildDashboard(years){
 function renderFilterBar(years){
   const tipos = [...new Set(DATA.map(d=>d.tipo))].sort();
   const conceptos = [...new Set(DATA.map(d=>d.concepto))].sort();
+  const articulos = [...new Set(DATA.map(d=>d.articulo).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es',{numeric:true}));
   const fb = document.getElementById('filterbar');
   fb.innerHTML = `
     <div class="fb-group">
@@ -476,6 +510,10 @@ function renderFilterBar(years){
       <select id="gfTipo"><option value="">Todos</option>${tipos.map(t=>`<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('')}</select>
     </div>
     <div class="fb-group">
+      <label for="gfArticulo">Artículo</label>
+      <select id="gfArticulo"><option value="">Todos los artículos</option>${articulos.map(a=>`<option value="${escapeHtml(a)}">Art. ${escapeHtml(a)}</option>`).join('')}</select>
+    </div>
+    <div class="fb-group">
       <label id="conceptLabel">Concepto</label>
       <details class="multi-select" id="gfConcepto" aria-labelledby="conceptLabel">
         <summary id="conceptSummary">Todos los conceptos</summary>
@@ -484,6 +522,10 @@ function renderFilterBar(years){
           ${conceptos.map(c=>`<label><input class="concept-option" type="checkbox" value="${escapeHtml(c)}"> <span>${escapeHtml(c)}</span></label>`).join('')}
         </div>
       </details>
+    </div>
+    <div class="fb-group" id="fbDetalleWrap">
+      <label for="gfDetalle">Detalle</label>
+      <select id="gfDetalle"><option value="">Todos los detalles</option></select>
     </div>
     <div class="fb-note" id="fbNote" role="status"></div>
   `;
@@ -518,25 +560,35 @@ function renderFilterBar(years){
   });
   document.getElementById('gfTipo').addEventListener('change', e=>{
     FILTERS.tipo=e.target.value;
-    syncConceptOptions();
+    syncFilterDependencies('tipo');
+    refreshFilteredViews();
+  });
+  document.getElementById('gfArticulo').addEventListener('change', e=>{
+    FILTERS.articulo=e.target.value;
+    syncFilterDependencies('articulo');
     refreshFilteredViews();
   });
   document.querySelectorAll('.concept-option').forEach(input=>input.addEventListener('change',()=>{
     FILTERS.conceptos=[...document.querySelectorAll('.concept-option:checked')].map(input=>input.value);
-    updateConceptSummary();
+    syncFilterDependencies('conceptos');
     refreshFilteredViews();
   }));
   document.getElementById('clearConceptos').addEventListener('click',()=>{
     FILTERS.conceptos=[];
     document.querySelectorAll('.concept-option').forEach(input=>{input.checked=false;});
-    updateConceptSummary();
+    syncFilterDependencies('conceptos');
     refreshFilteredViews();
+  });
+  document.getElementById('gfDetalle').addEventListener('change', e=>{
+    FILTERS.detalle=e.target.value;
+    renderDetalle(getFilteredRows());
   });
   document.addEventListener('click',event=>{
     const selector=document.getElementById('gfConcepto');
     if(selector?.open && !selector.contains(event.target)) selector.open=false;
   });
-  syncConceptOptions();
+  syncFilterDependencies('init');
+  setDetailFilterVisibility(false);
 }
 
 function updateConceptSummary(){
@@ -544,15 +596,45 @@ function updateConceptSummary(){
   document.getElementById('conceptSummary').textContent = count===0 ? 'Todos los conceptos' : count===1 ? FILTERS.conceptos[0] : `${count} conceptos seleccionados`;
 }
 
-function syncConceptOptions(){
-  const valid=new Set(DATA.filter(d=>!FILTERS.tipo || d.tipo===FILTERS.tipo).map(d=>d.concepto));
+function syncFilterDependencies(changed='init'){
+  const typeRows=DATA.filter(d=>!FILTERS.tipo || d.tipo===FILTERS.tipo);
+  const typeArticles=new Set(typeRows.map(d=>normalizeArticle(d.articulo)).filter(Boolean));
+  if(FILTERS.articulo && !typeArticles.has(normalizeArticle(FILTERS.articulo))) FILTERS.articulo='';
+
+  if(changed==='conceptos' && FILTERS.articulo){
+    const selectedArticles=new Set(typeRows
+      .filter(d=>!FILTERS.conceptos.length || FILTERS.conceptos.includes(d.concepto))
+      .map(d=>normalizeArticle(d.articulo)).filter(Boolean));
+    if(!selectedArticles.has(normalizeArticle(FILTERS.articulo))) FILTERS.articulo='';
+  }
+
+  const rowsByArticle=typeRows.filter(d=>!FILTERS.articulo || normalizeArticle(d.articulo)===normalizeArticle(FILTERS.articulo));
+  const valid=new Set(rowsByArticle.map(d=>d.concepto));
   FILTERS.conceptos=FILTERS.conceptos.filter(concepto=>valid.has(concepto));
+  const rowsBySelection=rowsByArticle.filter(d=>!FILTERS.conceptos.length || FILTERS.conceptos.includes(d.concepto));
+  const articulos=[...new Set(rowsBySelection.map(d=>d.articulo).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es',{numeric:true}));
+  const articleSelect=document.getElementById('gfArticulo');
+  articleSelect.innerHTML=`<option value="">Todos los artículos</option>${articulos.map(a=>`<option value="${escapeHtml(a)}">Art. ${escapeHtml(a)}</option>`).join('')}`;
+  articleSelect.value=FILTERS.articulo;
+
   document.querySelectorAll('.concept-option').forEach(input=>{
     input.disabled=!valid.has(input.value);
     input.checked=FILTERS.conceptos.includes(input.value);
     input.closest('label').hidden=input.disabled;
   });
   updateConceptSummary();
+
+  const detalles=[...new Set(rowsBySelection.map(d=>d.detalle).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
+  if(FILTERS.detalle && !detalles.includes(FILTERS.detalle)) FILTERS.detalle='';
+  const detailSelect=document.getElementById('gfDetalle');
+  detailSelect.innerHTML=`<option value="">Todos los detalles</option>${detalles.map(d=>`<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join('')}`;
+  detailSelect.value=FILTERS.detalle;
+  detailSelect.disabled=detalles.length===0;
+}
+
+function setDetailFilterVisibility(visible){
+  const group=document.getElementById('fbDetalleWrap');
+  if(group) group.style.display=visible?'flex':'none';
 }
 
 function applyPeriodoVisibility(){
@@ -581,27 +663,29 @@ function periodBounds(){
     ? {ini:1, fin:YEAR_CUTOFF.get(FILTERS.year)||0}
     : {ini:FILTERS.mesIni, fin:FILTERS.mesFin};
 }
-function getRows(year, mesIni, mesFin, tipo, conceptos){
+function getRows(year, mesIni, mesFin, tipo, articulo, conceptos){
   return DATA.filter(d=> d.ejercicio===year && d.mes_num>=mesIni && d.mes_num<=mesFin
-    && (!tipo || d.tipo===tipo) && (!conceptos?.length || conceptos.includes(d.concepto)));
+    && (!tipo || d.tipo===tipo)
+    && (!articulo || normalizeArticle(d.articulo)===normalizeArticle(articulo))
+    && (!conceptos?.length || conceptos.includes(d.concepto)));
 }
 function getFilteredRows(){
   const {ini,fin}=periodBounds();
-  return getRows(FILTERS.year, ini, fin, FILTERS.tipo, FILTERS.conceptos);
+  return getRows(FILTERS.year, ini, fin, FILTERS.tipo, FILTERS.articulo, FILTERS.conceptos);
 }
 function getPrevYearRows(){
   const {ini,fin}=periodBounds();
-  return getRows(FILTERS.year-1, ini, fin, FILTERS.tipo, FILTERS.conceptos);
+  return getRows(FILTERS.year-1, ini, fin, FILTERS.tipo, FILTERS.articulo, FILTERS.conceptos);
 }
 function sumField(rows, field){ return rows.reduce((sum,row)=>sum+(row[field] ?? 0),0); }
 function hasField(rows, field){ return rows.some(row=>row[field] !== null); }
 function contribuyentesDelPeriodo(year){
   const {ini,fin}=periodBounds();
   if(ini===fin){
-    const monthly=getRows(year,fin,fin,FILTERS.tipo,FILTERS.conceptos);
+    const monthly=getRows(year,fin,fin,FILTERS.tipo,FILTERS.articulo,FILTERS.conceptos);
     return hasField(monthly,'beneficiarios') ? sumField(monthly,'beneficiarios') : null;
   }
-  const terminal=getRows(year,fin,fin,FILTERS.tipo,FILTERS.conceptos);
+  const terminal=getRows(year,fin,fin,FILTERS.tipo,FILTERS.articulo,FILTERS.conceptos);
   return hasField(terminal,'contribuyentes') ? sumField(terminal,'contribuyentes') : null;
 }
 function sumBy(rows, keyFn){
@@ -696,7 +780,7 @@ function renderResumen(rows,prevRows){
       <h3>Conceptos principales</h3>
       <div class="cap">Conceptos más relevantes del periodo — ${periodoLabel()}</div>
       <div class="table-scroll"><table><thead><tr><th>Tipo</th><th>Concepto</th><th style="text-align:right">Monto (mdp)</th><th>Participación</th></tr></thead>
-      <tbody>${top2.length ? top2.map(([k,v])=>{
+      <tbody><tr class="total-row"><th colspan="2" scope="row">Total filtrado</th><td style="text-align:right">${acumulado!==null ? fmt(acumulado,1) : 'n/d'}</td><td style="text-align:center">${acumulado!==null && acumulado>0 ? '100.0%' : '—'}</td></tr>${top2.length ? top2.map(([k,v])=>{
         const [tipo,con] = JSON.parse(k);
         const pct = total>0 ? (v/total*100) : null;
         const pctCell = pct!==null ? `<div class="barcell"><div class="fill" style="--pct:${pct}%;"></div><div class="txt">${pct.toFixed(1)}%</div></div>` : `<span class="napct">— no aplica</span>`;
@@ -928,7 +1012,7 @@ function paintDistribucion(rows){
 }
 
 function paintTopsAnalisis(rows){
-  const total = sumField(rows,'monto');
+  const total = hasField(rows,'monto') ? sumField(rows,'monto') : null;
   const byKey = sumBy(rows, r=>JSON.stringify([r.tipo,r.concepto]));
   const top10 = [...byKey.entries()].sort((a,b)=>b[1]-a[1]).slice(0,10);
 
@@ -939,9 +1023,9 @@ function paintTopsAnalisis(rows){
       <h3>Top 10 conceptos por monto</h3>
       <div class="cap">${periodoLabel()}</div>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>Tipo</th><th>Concepto</th><th style="text-align:right">Monto (mdp)</th><th>Participación</th></tr></thead>
-      <tbody>${top10.length ? top10.map(([k,v],i)=>{
+      <tbody><tr class="total-row"><th colspan="3" scope="row">Total filtrado</th><td style="text-align:right">${total!==null ? fmt(total,1) : 'n/d'}</td><td style="text-align:center">${total!==null && total>0 ? '100.0%' : '—'}</td></tr>${top10.length ? top10.map(([k,v],i)=>{
         const [tipo,con] = JSON.parse(k);
-        const pct = total>0 ? (v/total*100) : null;
+        const pct = total!==null && total>0 ? (v/total*100) : null;
         const pctCell = pct!==null ? `<div class="barcell"><div class="fill" style="--pct:${pct}%;"></div><div class="txt">${pct.toFixed(1)}%</div></div>` : `<span class="napct">— no aplica</span>`;
         return `<tr><td>${i+1}</td><td>${tagFor(tipo)}</td><td>${escapeHtml(con)}</td><td style="text-align:right">${fmt(v)}</td><td>${pctCell}</td></tr>`;
       }).join('') : `<tr><td colspan="5" style="text-align:center;color:var(--grisclaro)">Sin datos para este periodo y filtros.</td></tr>`}</tbody></table></div>
@@ -952,10 +1036,16 @@ function paintTopsAnalisis(rows){
 function renderDetalle(rows){
   const el = document.getElementById('v-detalle');
   const {ini,fin}=periodBounds();
+  const filteredRows=FILTERS.detalle ? rows.filter(row=>row.detalle===FILTERS.detalle) : rows;
+  const contributorRows=ini===fin ? filteredRows : filteredRows.filter(row=>row.mes_num===fin);
+  const beneficiariosTotal=hasField(filteredRows,'beneficiarios') ? sumField(filteredRows,'beneficiarios') : null;
+  const contribuyentesTotal=hasField(contributorRows,ini===fin?'beneficiarios':'contribuyentes')
+    ? sumField(contributorRows,ini===fin?'beneficiarios':'contribuyentes') : null;
+  const montoTotal=hasField(filteredRows,'monto') ? sumField(filteredRows,'monto') : null;
   el.innerHTML = `
     <div class="section-heading"><h2>Detalle de registros</h2><p>${periodoLabel()}</p></div>
     <div class="card">
-      <div class="table-scroll"><table><caption class="sr-only">Registros de gasto fiscal filtrados</caption><thead><tr><th>Ejercicio</th><th>Mes</th><th>Tipo</th><th>Concepto</th><th style="text-align:right">Beneficiarios únicos del mes</th><th style="text-align:right">${ini===fin?'Contribuyentes únicos del mes':'Contribuyentes únicos acumulados al periodo'}</th><th style="text-align:right">Monto (mdp)</th></tr></thead>
+      <div class="table-scroll"><table class="detail-table"><caption class="sr-only">Registros de gasto fiscal filtrados</caption><thead><tr><th>Ejercicio</th><th>Mes</th><th>Tipo</th><th>ARTÍCULO</th><th>Concepto</th><th>DETALLE</th><th style="text-align:right">Beneficiarios únicos del mes</th><th style="text-align:right">${ini===fin?'Contribuyentes únicos del mes':'Contribuyentes únicos acumulados al periodo'}</th><th style="text-align:right">Monto (mdp)</th></tr></thead>
       <tbody id="tbDetalle"></tbody></table></div>
       ${ini!==fin ? `<p class="footnote">El acumulado de contribuyentes corresponde a enero–${MES_NOMBRE_LARGO[fin]} y se muestra solo en las filas del mes final.</p>` : ''}
       <div class="pagination">
@@ -967,14 +1057,22 @@ function renderDetalle(rows){
   const f = id=>document.getElementById(id);
   let page=1;
   function paint(){
-    const pageCount=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));
+    const pageCount=Math.max(1,Math.ceil(filteredRows.length/PAGE_SIZE));
     page=Math.min(page,pageCount);
-    const visible=rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
-    f('tbDetalle').innerHTML = visible.map(d=>
-      `<tr><td>${d.ejercicio}</td><td>${MES_NOMBRE[d.mes_num]}</td><td>${tagFor(d.tipo)}</td><td>${escapeHtml(d.concepto)}${d.tipo==='Subsidios' && d.concepto==='Predial' && d.rango ? ' '+escapeHtml(d.rango) : ''}${d.articulo?` <span class="detail-muted">(art. ${escapeHtml(d.articulo)})</span>`:''}</td>
-       <td style="text-align:right">${d.beneficiarios===null?'n/d':fmtInt(d.beneficiarios)}</td><td style="text-align:right">${ini===fin ? (d.beneficiarios===null?'n/d':fmtInt(d.beneficiarios)) : (d.mes_num===fin ? (d.contribuyentes===null?'n/d':fmtInt(d.contribuyentes)) : '')}</td><td style="text-align:right">${d.monto===null?'n/d':fmt(d.monto,1)}</td></tr>`
-    ).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--grisclaro)">Sin resultados para este filtro.</td></tr>';
-    f('detailCount').textContent=rows.length ? `Mostrando ${fmtInt((page-1)*PAGE_SIZE+1)}–${fmtInt(Math.min(page*PAGE_SIZE,rows.length))} de ${fmtInt(rows.length)} registros` : '0 registros';
+    const visible=filteredRows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE);
+    const totalRow=`<tr class="total-row"><th colspan="6" scope="row">Total filtrado</th><td style="text-align:right">${beneficiariosTotal===null?'n/d':fmtInt(beneficiariosTotal)}</td><td style="text-align:right">${contribuyentesTotal===null?'n/d':fmtInt(contribuyentesTotal)}</td><td style="text-align:right">${montoTotal===null?'n/d':fmt(montoTotal,1)}</td></tr>`;
+    const dataRows=visible.map(d=>{
+      const articulo=d.tipo==='Reducciones' && d.articulo ? escapeHtml(d.articulo) : '';
+      const detalle=d.tipo==='Reducciones' && d.detalle ? escapeHtml(d.detalle) : '';
+      const concepto=escapeHtml(d.concepto)+(d.tipo==='Subsidios' && d.concepto==='Predial' && d.rango ? ' '+escapeHtml(d.rango) : '');
+      const contribuyente=ini===fin
+        ? (d.beneficiarios===null?'n/d':fmtInt(d.beneficiarios))
+        : (d.mes_num===fin ? (d.contribuyentes===null?'n/d':fmtInt(d.contribuyentes)) : '');
+      return `<tr><td>${d.ejercicio}</td><td>${MES_NOMBRE[d.mes_num]}</td><td>${tagFor(d.tipo)}</td><td>${articulo}</td><td>${concepto}</td><td>${detalle}</td>
+       <td style="text-align:right">${d.beneficiarios===null?'n/d':fmtInt(d.beneficiarios)}</td><td style="text-align:right">${contribuyente}</td><td style="text-align:right">${d.monto===null?'n/d':fmt(d.monto,1)}</td></tr>`;
+    }).join('');
+    f('tbDetalle').innerHTML = totalRow+(dataRows || '<tr><td colspan="9" style="text-align:center;color:var(--grisclaro)">Sin resultados para este filtro.</td></tr>');
+    f('detailCount').textContent=filteredRows.length ? `Mostrando ${fmtInt((page-1)*PAGE_SIZE+1)}–${fmtInt(Math.min(page*PAGE_SIZE,filteredRows.length))} de ${fmtInt(filteredRows.length)} registros` : '0 registros';
     f('pageLabel').textContent=`Página ${page} de ${pageCount}`;
     f('prevPage').disabled=page<=1;
     f('nextPage').disabled=page>=pageCount;
